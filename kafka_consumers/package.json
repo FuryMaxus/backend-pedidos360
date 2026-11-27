@@ -1,0 +1,9 @@
+{
+  "name": "pedidos360-kafka-consumers",
+  "private": true,
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.600.0",
+    "@aws-sdk/lib-dynamodb": "^3.600.0",
+    "kafkajs": "^2.2.4"
+  }
+}

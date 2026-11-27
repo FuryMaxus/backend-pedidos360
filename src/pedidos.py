@@ -4,6 +4,7 @@ import os
 import boto3
 from datetime import datetime
 from src.utils import CORS_HEADERS, DecimalEncoder, obtener_identidad
+from src.kafka_producer import publicar_evento_pedido
 
 dynamodb = boto3.resource('dynamodb')
 tabla_pedidos = dynamodb.Table(os.environ.get('TABLA_PEDIDOS'))
@@ -20,8 +21,31 @@ TRANSICIONES_PERMITIDAS = {
     "CANCELADO": []  
 }
 
-def publicar_evento(pedido_id, tipo_evento, payload_extra=None, simular_error=False):
+def _obtener_correlation_id(event):
+    headers = event.get("headers") or {}
+    return headers.get("x-correlation-id") or headers.get("X-Correlation-Id") or str(uuid.uuid4())
 
+def _calcular_total(pedido, body=None):
+    if pedido.get("total") is not None:
+        return float(pedido["total"])
+    if body and body.get("total") is not None:
+        return float(body["total"])
+
+    total = 0.0
+    for item in pedido.get("items", []):
+        precio = item.get("precio") or item.get("precio_unitario") or item.get("price")
+        if precio is None and item.get("producto_id"):
+            try:
+                resp_cat = tabla_catalogo.get_item(Key={"id": item["producto_id"]})
+                prod = resp_cat.get("Item") or {}
+                precio = prod.get("precio") or prod.get("price") or 0
+            except Exception:
+                precio = 0
+        cantidad = item.get("cantidad") or 1
+        total += float(precio or 0) * int(cantidad)
+    return total
+
+def publicar_evento(pedido_id, tipo_evento, payload_extra=None, simular_error=False):
     topic_arn = os.environ.get('TOPIC_ARN_EVENTOS')
     
     mensaje = {
@@ -49,13 +73,14 @@ def publicar_evento(pedido_id, tipo_evento, payload_extra=None, simular_error=Fa
 
 def crear_pedido(event, context):
     roles, user_id = obtener_identidad(event)
+    correlation_id = _obtener_correlation_id(event)
     
     if "Cliente" not in roles and "Operador" not in roles:
         return {
             "statusCode": 403,
             "body": json.dumps({"error": "Acceso denegado"}),
             "headers": CORS_HEADERS
-            }
+        }
 
     body = json.loads(event.get("body", "{}")) if event.get("body") else {}
     
@@ -64,7 +89,7 @@ def crear_pedido(event, context):
             "statusCode": 400,
             "body": json.dumps({"error": "Faltan los items del pedido"}),
             "headers": CORS_HEADERS
-            }
+        }
     
     cliente_id = user_id if "Cliente" in roles else body.get("cliente_id", user_id)
     
@@ -77,11 +102,24 @@ def crear_pedido(event, context):
     }
     
     tabla_pedidos.put_item(Item=nuevo_pedido)
+
+    try:
+        meta_kafka = publicar_evento_pedido(
+            estado="CREADO", 
+            pedido_id=nuevo_pedido["id"],
+            cliente_id=nuevo_pedido["cliente_id"],
+            total=_calcular_total(nuevo_pedido, body),
+            correlation_id=correlation_id
+        )
+        print(f"Evento publicado en Kafka: particion={meta_kafka['particion']} offset={meta_kafka['offset']}")
+    except Exception as e:
+        print(f"ADVERTENCIA: No se pudo publicar en Kafka (el pedido sigue su curso): {str(e)}")
+
     return {
         "statusCode": 201,
         "body": json.dumps(nuevo_pedido, cls=DecimalEncoder),
         "headers": CORS_HEADERS
-        }
+    }
 
 def listar_pedidos(event, context):
     roles, user_id = obtener_identidad(event)
@@ -137,7 +175,7 @@ def obtener_pedido(event, context):
             "statusCode": 404,
             "body": json.dumps({"error": "Pedido no encontrado"}),
             "headers": CORS_HEADERS
-            }
+        }
         
     if "Cliente" in roles and "Administrador" not in roles and "Operador" not in roles:
         if pedido.get("cliente_id") != user_id:
@@ -145,24 +183,24 @@ def obtener_pedido(event, context):
                 "statusCode": 403,
                 "body": json.dumps({"error": "Acceso denegado"}),
                 "headers": CORS_HEADERS
-                }
+            }
             
     return {
         "statusCode": 200,
-        "body": json.dumps(pedido,cls=DecimalEncoder),
+        "body": json.dumps(pedido, cls=DecimalEncoder),
         "headers": CORS_HEADERS
-        }
-
+    }
 
 def actualizar_estado(event, context):
     roles, _ = obtener_identidad(event)
+    correlation_id = _obtener_correlation_id(event)
     
     if "Operador" not in roles and "Administrador" not in roles:
         return {
             "statusCode": 403,
             "body": json.dumps({"error": "Acceso denegado"}),
             "headers": CORS_HEADERS
-            }
+        }
         
     path_params = event.get("pathParameters", {}) or {}
     pedido_id = path_params.get("id")
@@ -177,7 +215,7 @@ def actualizar_estado(event, context):
             "statusCode": 404,
             "body": json.dumps({"error": "Pedido no encontrado"}),
             "headers": CORS_HEADERS
-            }
+        }
 
     estado_actual = pedido.get("estado")
     
@@ -186,7 +224,7 @@ def actualizar_estado(event, context):
             "statusCode": 400,
             "body": json.dumps({"error": "Estado inválido"}),
             "headers": CORS_HEADERS
-            }
+        }
         
     if nuevo_estado not in TRANSICIONES_PERMITIDAS.get(estado_actual, []):
         return {
@@ -232,9 +270,21 @@ def actualizar_estado(event, context):
         ExpressionAttributeValues={":nuevo_estado": nuevo_estado}
     )
 
-    pedido["estado"] = nuevo_estado    
+    pedido["estado"] = nuevo_estado
 
-   
+    try:
+        meta_kafka = publicar_evento_pedido(
+            estado=nuevo_estado,
+            pedido_id=pedido_id,
+            cliente_id=pedido.get("cliente_id", "SIN_CLIENTE"),
+            total=_calcular_total(pedido, body),
+            correlation_id=correlation_id
+        )
+        print(f"Evento PEDIDO_{nuevo_estado} publicado en Kafka: particion={meta_kafka['particion']} offset={meta_kafka['offset']}")
+    except Exception as e:
+        print(f"Error publicando PEDIDO_{nuevo_estado} en Kafka: {str(e)}")
+        raise
+
     try:
         if nuevo_estado == "ACEPTADO":
             publicar_evento(
@@ -266,6 +316,6 @@ def actualizar_estado(event, context):
 
     return {
         "statusCode": 200,
-        "body": json.dumps(pedido,cls=DecimalEncoder),
+        "body": json.dumps(pedido, cls=DecimalEncoder),
         "headers": CORS_HEADERS
-        }
+    }

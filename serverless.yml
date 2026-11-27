@@ -14,6 +14,10 @@ provider:
     DLQ_KITCHEN_URL: !Ref KitchenDLQ
     DLQ_INVOICE_URL: !Ref InvoiceDLQ
     DLQ_STOCK_URL: !Ref StockDLQ
+    KAFKA_BROKERS: ${env:KAFKA_BROKERS}
+    KAFKA_TOPIC_PEDIDOS: pedidos.eventos
+    TABLA_REPORTES: pedidos-reportes-dev
+    TABLA_AUDITORIA: pedidos-auditoria-dev
   httpApi:
     cors: true
     authorizers:
@@ -28,11 +32,12 @@ provider:
 functions:
   crearPedido:
     handler: src.pedidos.crear_pedido
+    timeout: 15
     events:
       - httpApi:
           path: /api/orders
           method: post
-          authorizer: 
+          authorizer:
             name: entraIdAuthorizer
             scopes:
               - orders.write
@@ -58,11 +63,12 @@ functions:
               - orders.read
   actualizarEstadoPedido:
     handler: src.pedidos.actualizar_estado
+    timeout: 15
     events:
       - httpApi:
           path: /api/orders/{id}/estado
           method: patch
-          authorizer: 
+          authorizer:
             name: entraIdAuthorizer
             scopes:
               - orders.write
@@ -164,6 +170,78 @@ functions:
           batchSize: 1
           functionResponseType: ReportBatchItemFailures
   
+  reportConsumer:
+    handler: kafka_consumers/report.handler
+    runtime: nodejs22.x
+    timeout: 30
+    environment:
+      KAFKA_BROKERS: ${env:KAFKA_BROKER_1},${env:KAFKA_BROKER_2},${env:KAFKA_BROKER_3}
+    vpc:
+      securityGroupIds:
+        - ${env:KAFKA_SG_ID}
+      subnetIds:
+        - ${env:SUBNET_ID_1}
+        - ${env:SUBNET_ID_2}
+    events:
+      - kafka:
+          topic: pedidos.eventos
+          bootstrapServers:
+            - ${env:KAFKA_BROKER_1}
+            - ${env:KAFKA_BROKER_2}
+            - ${env:KAFKA_BROKER_3}
+          consumerGroupId: report
+          startingPosition: TRIM_HORIZON
+          batchSize: 25
+          accessConfigurations:
+            vpcSecurityGroup:
+              - ${env:KAFKA_SG_ID}
+            vpcSubnet:
+              - ${env:SUBNET_ID_1}
+              - ${env:SUBNET_ID_2}
+
+  auditConsumer:
+    handler: kafka_consumers/audit.handler
+    runtime: nodejs22.x
+    timeout: 30
+    environment:
+      KAFKA_BROKERS: ${env:KAFKA_BROKER_1},${env:KAFKA_BROKER_2},${env:KAFKA_BROKER_3}
+    vpc:
+      securityGroupIds:
+        - ${env:KAFKA_SG_ID}
+      subnetIds:
+        - ${env:SUBNET_ID_1}
+        - ${env:SUBNET_ID_2}
+    events:
+      - kafka:
+          topic: pedidos.eventos
+          bootstrapServers:
+            - ${env:KAFKA_BROKER_1}
+            - ${env:KAFKA_BROKER_2}
+            - ${env:KAFKA_BROKER_3}
+          consumerGroupId: audit
+          startingPosition: TRIM_HORIZON
+          batchSize: 25
+          accessConfigurations:
+            vpcSecurityGroup:
+              - ${env:KAFKA_SG_ID}
+            vpcSubnet:
+              - ${env:SUBNET_ID_1}
+              - ${env:SUBNET_ID_2}
+  monitorKpis:
+    handler: kafka_consumers/report.obtenerKpis
+    runtime: nodejs22.x
+    events:
+      - httpApi:
+          path: /api/monitor/kpis
+          method: get
+
+  monitorEventos:
+    handler: kafka_consumers/audit.listarEventos
+    runtime: nodejs22.x
+    events:
+      - httpApi:
+          path: /api/monitor/eventos
+          method: get
 
 resources:
   Resources:
@@ -299,3 +377,26 @@ resources:
               Condition:
                 ArnEquals:
                   aws:SourceArn: !Ref PedidosTopic
+    TablaReportesDynamo:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: pedidos-reportes-dev
+        AttributeDefinitions:
+          - AttributeName: id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: id
+            KeyType: HASH
+        BillingMode: PAY_PER_REQUEST
+
+    TablaAuditoriaDynamo:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: pedidos-auditoria-dev
+        AttributeDefinitions:
+          - AttributeName: id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: id
+            KeyType: HASH
+        BillingMode: PAY_PER_REQUEST

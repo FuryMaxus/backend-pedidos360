@@ -1,4 +1,15 @@
-/.venv
-/node_modules
-/.serverless
+# Variables de entorno 
 .env
+.env.*
+!.env.example
+
+# Serverless Framework y dependencias Node
+.serverless/
+node_modules/
+npm-debug.log*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
