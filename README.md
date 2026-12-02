@@ -7,23 +7,25 @@ Un backend de grado de producción para una plataforma de pedidos de comida, con
 El sistema utiliza un enfoque de microservicios distribuidos, eliminando la necesidad de gestionar servidores de aplicación tradicionales y optimizando los costos mediante `httpApi`.
 
 -   **Infraestructura:** AWS Lambda, API Gateway (HTTP API V2), Amazon VPC (Gateway Endpoint para DynamoDB), Serverless Framework.
--   **Lenguajes y Runtimes:** Python 3.13 (API principal y productor Kafka) y Node.js 22.x (consumidores Kafka y API de monitoreo).
+-   **Lenguajes y Runtimes:** Python 3.13 (API principal, workers SQS y productor Kafka) y Node.js 22.x (consumidores Kafka y API de monitoreo).
 -   **Base de Datos:** Amazon DynamoDB con facturación `PAY_PER_REQUEST` (tablas independientes para Pedidos, Catálogo, Reportes/KPIs y Auditoría).
 -   **Eventos y Streaming:**
-    -   **Amazon SNS + SQS:** Patrón Pub/Sub para desacoplamiento operativo (descuento de stock, notificaciones, tickets de cocina y boletas).
-    -   **Apache Kafka (EC2 + Docker Compose):** Clúster de 3 brokers con 3 nodos ZooKeeper y Kafka UI para ingesta de eventos de dominio (`pedidos.eventos`) y tolerancia a fallos mediante Dead Letter Topic (`pedidos.eventos.dlt`).
+    -   **Amazon SNS + SQS:** Patrón Pub/Sub para desacoplamiento operativo (descuento de stock, notificaciones por correo, tickets de cocina y boletas) con soporte para reintentos parciales y *Dead Letter Queues* (DLQ).
+    -   **Apache Kafka (EC2 + Docker Compose):** Clúster de 3 brokers con 3 nodos ZooKeeper y Kafka UI para ingesta de eventos de dominio (`pedidos.eventos`) y tolerancia a fallos mediante *Dead Letter Topic* (`pedidos.eventos.dlt`).
 -   **Autenticación y Seguridad:** Microsoft Entra ID (Azure AD) con validación nativa JWT en API Gateway.
 
 ## Características Principales
 
 -   **Seguridad Zero-Trust en la Frontera:** Control de acceso validado criptográficamente en API Gateway mediante Entra ID. Las peticiones sin token, con token expirado o de otro tenant son rechazadas con `401 Unauthorized` antes de invocar las funciones Lambda.
 -   **Máquina de Estados Finita (FSM):** Lógica estricta de transiciones (`CREADO -> ACEPTADO -> EN_PREPARACION -> DESPACHADO -> ENTREGADO`, además de `CANCELADO`) para evitar estados inválidos en el ciclo de vida del pedido.
--   **Desacoplamiento Operativo (SNS / SQS):** Cuando un pedido cambia de estado, `actualizarEstadoPedido` publica eventos hacia SNS para ejecutar de forma asíncrona tareas como `descontarStockEvento`, envío de correos, tickets de cocina y generación de boletas.
+-   **Desacoplamiento Operativo y Resiliencia (SNS / SQS):** Cuando un pedido cambia de estado, `actualizarEstadoPedido` publica eventos hacia SNS para disparar de forma asíncrona `descontarStockEvento`, envío de correos, tickets de cocina y generación de boletas. Los workers en `notificaciones.py` implementan **Partial Batch Responses** (`batchItemFailures`) para reintentar únicamente los mensajes con fallos transitorios y enrutan mensajes con errores no recuperables hacia sus respectivas **Dead Letter Queues (DLQ)**.
 -   **Streaming de Eventos e Idempotencia (Kafka + DynamoDB):**
     -   Al crear o actualizar un pedido, `src/kafka_producer.py` normaliza el evento al contrato DTO (`PEDIDO_<ESTADO>`) y lo publica en el tópico `pedidos.eventos`.
     -   Los consumidores `reportConsumer` y `auditConsumer` se ejecutan dentro de la VPC conectándose por red privada a los brokers de Kafka, validan el esquema del mensaje (desviando payloads inválidos a `pedidos.eventos.dlt`) y garantizan **procesamiento idempotente** mediante operaciones atómicas en DynamoDB.
 
-├── infra/
+## Estructura del Proyecto
+
+    ├── infra/
     │   └── kafka/
     │       ├── docker-compose.yml  # Clúster Kafka (3 brokers + 3 ZooKeeper + Kafka UI)
     │       └── .env.example        # Plantilla de IPs pública y privada de la EC2
@@ -135,7 +137,7 @@ Para que el backend aplique correctamente las reglas de negocio, el administrado
 
 -   **Cliente**: Dueño de su información. Puede crear pedidos y consultar exclusivamente su propio historial.
 -   **Operador**: Encargado de logística y atención. Puede listar la cola global de pedidos, crear nuevos pedidos (simulando atención en caja) y avanzar la máquina de estados de los pedidos en curso. No tiene permisos de escritura sobre el catálogo.
--   **Administrador**: Tiene control exclusivo y total sobre el CRUD del catálogo (crear, editar, eliminar productos y realizar ajustes manuales de stock). De acuerdo con el flujo de negocio, el administrador no crea pedidos operativamente.
+-   **Administrador**: Tiene control exclusivo sobre el CRUD del catálogo (crear, editar, eliminar productos y realizar ajustes manuales de stock) y la administración dinámica de colas SQS (`/api/queues`). De acuerdo con el flujo de negocio, no crea pedidos operativamente.
 
 **Excepciones de Acceso Público:**
 -   `GET /api/catalog`: Permite que cualquier usuario no autenticado visualice el menú disponible.
