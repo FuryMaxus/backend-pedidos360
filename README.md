@@ -23,36 +23,48 @@ El sistema utiliza un enfoque de microservicios distribuidos, eliminando la nece
     -   Al crear o actualizar un pedido, `src/kafka_producer.py` normaliza el evento al contrato DTO (`PEDIDO_<ESTADO>`) y lo publica en el tópico `pedidos.eventos`.
     -   Los consumidores `reportConsumer` y `auditConsumer` se ejecutan dentro de la VPC conectándose por red privada a los brokers de Kafka, validan el esquema del mensaje (desviando payloads inválidos a `pedidos.eventos.dlt`) y garantizan **procesamiento idempotente** mediante operaciones atómicas en DynamoDB.
 
-## Estructura del Proyecto
-
+├── infra/
+    │   └── kafka/
+    │       ├── docker-compose.yml  # Clúster Kafka (3 brokers + 3 ZooKeeper + Kafka UI)
+    │       └── .env.example        # Plantilla de IPs pública y privada de la EC2
     ├── src/
-    │   ├── pedidos.py          # Microservicio: Gestión de órdenes, FSM y emisión de eventos
-    │   ├── catalogo.py         # Microservicio: Gestión de productos y stock
-    │   ├── kafka_producer.py   # Productor Kafka: Mapeo DTO y publicación en pedidos.eventos
-    │   └── utils.py            # Utilidades: CORS global y extracción de Claims JWT
+    │   ├── pedidos.py              # Microservicio: Gestión de órdenes, FSM y emisión de eventos
+    │   ├── catalogo.py             # Microservicio: Gestión de productos y stock
+    │   ├── notificaciones.py       # Workers SQS: Email, ticket de cocina, boleta y enrutamiento a DLQ
+    │   ├── admin_colas.py          # Administración SQS: Creación y eliminación dinámica de colas
+    │   ├── kafka_producer.py       # Productor Kafka: Mapeo DTO y publicación en pedidos.eventos
+    │   └── utils.py                # Utilidades: CORS global y extracción de Claims JWT
     ├── kafka_consumers/
-    │   ├── audit.js            # Consumidor Kafka (auditoría) y handler GET /api/monitor/eventos
-    │   ├── report.js           # Consumidor Kafka (métricas) y handler GET /api/monitor/kpis
-    │   ├── package.json        # Dependencias Node.js para consumidores (kafkajs, AWS SDK v3)
-    │   └── shared/             # Validación DTO, configuración de tópicos y wrapper Lambda-Kafka
-    ├── serverless.yml          # Infraestructura como Código (IaC)
-    ├── .env.example            # Plantilla de variables de entorno
+    │   ├── audit.js                # Consumidor Kafka (auditoría) y handler GET /api/monitor/eventos
+    │   ├── report.js               # Consumidor Kafka (métricas) y handler GET /api/monitor/kpis
+    │   ├── package.json            # Dependencias Node.js para consumidores (kafkajs, AWS SDK v3)
+    │   └── shared/                 # Validación DTO, configuración de tópicos y wrapper Lambda-Kafka
+    ├── serverless.yml              # Infraestructura como Código (IaC)
+    ├── .env.example                # Plantilla de variables de entorno del backend
     └── README.md
 
 ## Instalación y Despliegue
 
 ### 1. Prerrequisitos
 -   Cuenta de AWS configurada (`aws configure`) en la región `us-east-1`.
--   Clúster Apache Kafka activo en EC2 (con listeners externos en puertos `9092-9094` y privados de VPC en puertos `19092-19094`).
+-   Instancia EC2 Ubuntu con Docker y Docker Compose instalados, con Security Group habilitando los puertos `9092-9094` (acceso externo), `8080` (Kafka UI) y `19092-19094` (tráfico interno de VPC).
+-   VPC Gateway Endpoint activo para `com.amazonaws.us-east-1.dynamodb`.
 -   Node.js 22+, Python 3.13 y Serverless Framework instalados: `npm install -g serverless`
 
-### 2. Instalación de Dependencias de Consumidores
+### 2. Levantar el Clúster Kafka en EC2
+Copia los archivos de `infra/kafka/` a tu instancia EC2, configura las IPs pública (Elastic IP) y privada (`172.31.x.x`) y arranca los contenedores:
+
+    cp infra/kafka/.env.example infra/kafka/.env
+    # Editar KAFKA_HOST y KAFKA_PRIVATE_HOST en .env
+    docker compose -f infra/kafka/docker-compose.yml up -d
+
+### 3. Instalación de Dependencias de Consumidores
 Instala las dependencias Node.js necesarias para las Lambdas consumidoras de Kafka:
 
     cd kafka_consumers && npm install && cd ..
 
-### 3. Configuración de Entorno (Entra ID y Kafka)
-Crea el archivo `.env` a partir de la plantilla:
+### 4. Configuración de Entorno (Entra ID y Kafka)
+Crea el archivo `.env` en la raíz del proyecto a partir de la plantilla:
 
     cp .env.example .env
 
@@ -73,8 +85,8 @@ Edita `.env` con las credenciales de Microsoft Entra ID y los parámetros de red
     SUBNET_ID_1=subnet-xxxxxxxx
     SUBNET_ID_2=subnet-yyyyyyyy
 
-### 4. Despliegue
-Despliega toda la infraestructura (Lambdas, DynamoDB, SNS/SQS, Event Source Mappings de Kafka y API Gateway) con:
+### 5. Despliegue en AWS
+Despliega toda la infraestructura (Lambdas, DynamoDB, SNS/SQS, Event Source Mappings de Kafka y API Gateway) de forma manual con:
 
     sls deploy
 
